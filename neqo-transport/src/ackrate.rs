@@ -6,7 +6,10 @@
 
 // Management of the peer's ack rate.
 
-use std::{cmp::max, time::Duration};
+use std::{
+    cmp::{max, min},
+    time::Duration,
+};
 
 use neqo_common::{Buffer, qtrace};
 
@@ -35,25 +38,32 @@ impl AckRate {
         // At worst, require an ACK every 256 packets.
         const MAX_PACKETS: usize = 256;
         const RTT_RATIO: u32 = ConnectionParameters::ACK_RATIO_SCALE as u32;
-        const MAX_DELAY: Duration = Duration::from_millis(50);
+        /// The maximum value we will respect.
+        const MAX_DELAY_US: u32 = 50_000;
 
         let packets = cwnd * PACKET_RATIO / mtu / usize::from(ratio);
         let packets = packets.clamp(MIN_PACKETS, MAX_PACKETS);
         let delay = rtt * RTT_RATIO / u32::from(ratio);
-        let delay = delay.clamp(minimum, MAX_DELAY);
+        // Try to respect the peer's minimum, unless it exceeds our hard cap.
+        let delay = min(Self::delay_us(max(delay, minimum)), MAX_DELAY_US);
         qtrace!("AckRate inputs: {cwnd}/{mtu}/{ratio}, {rtt:?}");
         Self {
             packets: u16::try_from(packets).expect("clamped to MAX_PACKETS"),
-            delay: Self::delay_us(delay),
+            delay,
         }
     }
 
-    pub fn write_frame<B: Buffer>(self, builder: &mut packet::Builder<B>, seqno: u64) -> bool {
+    pub fn write_frame<B: Buffer>(
+        self,
+        builder: &mut packet::Builder<B>,
+        seqno: u64,
+        peer_minimum: Duration,
+    ) -> bool {
         builder.write_varint_frame(&[
             u64::from(FrameType::AckFrequency),
             seqno,
             u64::from(self.packets),
-            u64::from(self.delay),
+            u64::from(max(self.delay, Self::delay_us(peer_minimum))),
             0,
         ])
     }
@@ -113,7 +123,9 @@ impl FlexibleAckRate {
     ) {
         if !self.frame_outstanding
             && self.current.needs_update(self.target)
-            && self.target.write_frame(builder, self.next_frame_seqno)
+            && self
+                .target
+                .write_frame(builder, self.next_frame_seqno, self.min_ack_delay)
         {
             qtrace!("FlexibleAckRate: write frame {:?}", self.target);
             self.frame_outstanding = true;
