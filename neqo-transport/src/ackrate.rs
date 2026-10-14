@@ -225,3 +225,51 @@ impl Default for PeerAckDelay {
         Self::fixed(DEFAULT_REMOTE_ACK_DELAY)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::max;
+
+    use neqo_common::Encoder;
+
+    use super::{AckRate, ConnectionParameters, Duration};
+    use crate::{frame::FrameType, packet::Builder};
+
+    #[test]
+    fn ack_delay_bounds() {
+        for (peer_min, rtt, actual, reported) in [
+            (1_000, 0, 1_000, 1_000),
+            (1_000, 25_000, 25_000, 25_000),
+            (1_000, 100_000, 50_000, 50_000),
+            (50_000, 100_000, 50_000, 50_000),
+            (50_001, 25_000, 50_000, 50_001),
+            (60_000, 100_000, 50_000, 60_000),
+            (16_383_000, 100_000, 50_000, 16_383_000),
+        ] {
+            let rate = AckRate::new(
+                Duration::from_micros(peer_min),
+                ConnectionParameters::ACK_RATIO_SCALE,
+                12_000,
+                1_200,
+                Duration::from_micros(rtt),
+            );
+            assert_eq!(rate.delay, actual, "minimum={peer_min}us, RTT={rtt}us");
+
+            let mut builder = Builder::short::<Vec<_>>(Encoder::default(), false, None, 100);
+            let header_len = builder.len();
+            assert!(rate.write_frame(&mut builder, 7, Duration::from_micros(peer_min)));
+
+            let enc = Encoder::from(builder);
+            let mut dec = enc.as_decoder();
+            dec.skip(header_len);
+            assert_eq!(
+                Some(u64::from(FrameType::AckFrequency)),
+                dec.decode_varint()
+            );
+            assert_eq!(Some(7), dec.decode_varint());
+            assert!(dec.decode_varint().is_some()); // packet count
+            assert_eq!(Some(reported), dec.decode_varint());
+            assert_eq!(Some(0), dec.decode_varint()); // reordering
+        }
+    }
+}
